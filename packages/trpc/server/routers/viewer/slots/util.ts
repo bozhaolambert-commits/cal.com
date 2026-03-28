@@ -1419,6 +1419,18 @@ export class AvailableSlotsService {
       availableTimeSlots = timeSlots;
     }
 
+    // When rescheduling, filter out slots where the guest (invitee) is already busy
+    if (input.rescheduleUid && !eventType.seatsPerTimeSlot) {
+      availableTimeSlots = await this._filterSlotsForGuestAvailability({
+        availableTimeSlots,
+        rescheduleUid: input.rescheduleUid,
+        startTime,
+        endTime,
+        eventLength: input.duration || eventType.length,
+        loggerWithEventDetails,
+      });
+    }
+
     const reservedSlots = await this._getReservedSlotsAndCleanupExpired({
       bookerClientUid,
       eventTypeId: eventType.id,
@@ -1687,5 +1699,85 @@ export class AvailableSlotsService {
       slots: filteredSlotsMappedToDate,
       ...troubleshooterData,
     };
+  }
+
+  /**
+   * When rescheduling, filter available slots to exclude times when the guest
+   * (original invitee) already has a confirmed Cal.com booking.
+   * Only applies if the guest is a registered Cal.com user.
+   */
+  private async _filterSlotsForGuestAvailability({
+    availableTimeSlots,
+    rescheduleUid,
+    startTime,
+    endTime,
+    eventLength,
+    loggerWithEventDetails,
+  }: {
+    availableTimeSlots: Awaited<ReturnType<typeof getSlots>>;
+    rescheduleUid: string;
+    startTime: Dayjs;
+    endTime: Dayjs;
+    eventLength: number;
+    loggerWithEventDetails: Logger;
+  }): Promise<Awaited<ReturnType<typeof getSlots>>> {
+    // 1. Look up the original booking to get the guest's email
+    const originalBooking = await this.dependencies.bookingRepo.findByUidIncludeEventTypeAttendeesAndUser({
+      bookingUid: rescheduleUid,
+    });
+
+    if (!originalBooking?.attendees?.length) return availableTimeSlots;
+
+    // 2. Identify the guest: first attendee whose email differs from the organizer's
+    const organizerEmail = originalBooking.user?.email;
+    const guestAttendee = originalBooking.attendees.find(
+      (attendee) => attendee.email !== organizerEmail
+    );
+
+    if (!guestAttendee) return availableTimeSlots;
+
+    // 3. Check if the guest is a registered Cal.com user
+    const guestUser = await this.dependencies.userRepo.findByEmail({
+      email: guestAttendee.email,
+    });
+
+    if (!guestUser) {
+      loggerWithEventDetails.debug("Guest is not a Cal.com user, skipping guest availability check", {
+        guestEmail: guestAttendee.email,
+      });
+      return availableTimeSlots;
+    }
+
+    loggerWithEventDetails.info("Checking guest availability for reschedule slot filtering", {
+      guestEmail: guestAttendee.email,
+      guestUserId: guestUser.id,
+    });
+
+    // 4. Fetch the guest's confirmed bookings in the requested time window,
+    //    excluding the booking being rescheduled so it doesn't block itself
+    const guestBusyBookings =
+      await this.dependencies.bookingRepo.findAcceptedBookingsByUserIdBetween({
+        userId: guestUser.id,
+        startDate: startTime.toDate(),
+        endDate: endTime.toDate(),
+        excludeUid: rescheduleUid,
+      });
+
+    if (!guestBusyBookings.length) return availableTimeSlots;
+
+    // 5. Remove any slot that overlaps with the guest's existing bookings
+    return availableTimeSlots.filter((slot) => {
+      const slotStart = slot.time;
+      const slotEnd = slot.time.add(eventLength, "minute");
+
+      const hasConflict = guestBusyBookings.some((busyBooking) => {
+        const busyStart = dayjs(busyBooking.startTime);
+        const busyEnd = dayjs(busyBooking.endTime);
+        // Overlap: slot starts before busy ends AND slot ends after busy starts
+        return slotStart.isBefore(busyEnd) && slotEnd.isAfter(busyStart);
+      });
+
+      return !hasConflict;
+    });
   }
 }

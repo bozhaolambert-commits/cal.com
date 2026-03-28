@@ -838,6 +838,34 @@ export class BookingRepository implements IBookingRepository {
     "findAllExistingBookingsForEventTypeBetween"
   );
 
+  async findAcceptedBookingsByUserIdBetween({
+    userId,
+    startDate,
+    endDate,
+    excludeUid,
+  }: {
+    userId: number;
+    startDate: Date;
+    endDate: Date;
+    excludeUid?: string;
+  }) {
+    return this.prismaClient.booking.findMany({
+      where: {
+        userId,
+        startTime: { lte: endDate },
+        endTime: { gte: startDate },
+        status: { in: [BookingStatus.ACCEPTED] },
+        ...(excludeUid ? { uid: { not: excludeUid } } : {}),
+      },
+      select: {
+        id: true,
+        startTime: true,
+        endTime: true,
+        title: true,
+      },
+    });
+  }
+
   async getAllBookingsForRoundRobin({
     users,
     eventTypeId,
